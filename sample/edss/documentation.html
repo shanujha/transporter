@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Database Backup Script — Technical Documentation</title>
+<style>
+:root{color-scheme:light;--ink:#172033;--muted:#596579;--line:#dce2ea;--panel:#f5f7fa;--accent:#2457a7;--code:#111827;--codeink:#e5e7eb;--warn:#fff7e6}
+*{box-sizing:border-box}body{margin:0;background:#f3f5f8;color:var(--ink);font:16px/1.65 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{background:#14243b;color:#fff;padding:48px max(24px,calc((100% - 1040px)/2)) 38px}header p{max-width:850px;color:#d6dfeb;margin:10px 0 0}header h1{font-size:clamp(2rem,5vw,3rem);line-height:1.15;margin:0}
+main{max-width:1040px;margin:32px auto;padding:0 22px 60px}.intro,.section,.toc{background:#fff;border:1px solid var(--line);border-radius:12px;padding:24px;margin:18px 0;box-shadow:0 2px 8px #15243b08}
+h2{font-size:1.45rem;margin:0 0 12px}h3{font-size:1.05rem;margin:20px 0 8px}p{margin:8px 0 12px}.muted{color:var(--muted)}.toc ol{columns:2;margin-bottom:0}.toc a{color:var(--accent);text-decoration:none}.toc a:hover{text-decoration:underline}
+pre{overflow:auto;background:var(--code);color:var(--codeink);padding:16px 18px;border-radius:8px;font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre;margin:12px 0 18px}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.inline{background:#eef1f5;padding:2px 5px;border-radius:4px}.callout{background:var(--warn);border-left:4px solid #d99a22;padding:12px 15px;border-radius:5px;margin:14px 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.tile{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px}.tile strong{display:block}.tag{display:inline-block;background:#eaf0fb;color:#234c8b;border-radius:99px;padding:2px 9px;font-size:.78rem;font-weight:650}table{width:100%;border-collapse:collapse;margin:12px 0}th,td{text-align:left;border-bottom:1px solid var(--line);padding:9px 10px;vertical-align:top}th{background:var(--panel)}footer{color:var(--muted);font-size:.9rem;padding:20px 0}@media(max-width:650px){.toc ol{columns:1}header{padding-top:34px}.section,.intro,.toc{padding:18px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Database Backup Script</h1>
+  <p>Technical documentation for the reusable Bash backup process covering PostgreSQL, MongoDB, optional remote upload through <code>transporter-tui</code>, retention cleanup, logging and failure handling.</p>
+</header>
+<main>
+<section class="intro">
+  <span class="tag">Operational reference</span>
+  <h2>Purpose and execution flow</h2>
+  <p>The script creates timestamped compressed backups of the PostgreSQL and MongoDB Docker containers. It reads credentials from the application's environment files, optionally stages and uploads backup artifacts to a remote <code>/EDSS</code> destination, and removes old local backup artifacts according to a retention period.</p>
+  <div class="grid">
+    <div class="tile"><strong>1. Load configuration</strong><span class="muted">Environment variables and .env files</span></div>
+    <div class="tile"><strong>2. Validate containers</strong><span class="muted">Check both Docker containers are running</span></div>
+    <div class="tile"><strong>3. Create backups</strong><span class="muted">pg_dump and mongodump, compressed</span></div>
+    <div class="tile"><strong>4. Upload (optional)</strong><span class="muted">Stage artifacts and run transporter-tui</span></div>
+    <div class="tile"><strong>5. Apply retention</strong><span class="muted">Delete artifacts older than configured age</span></div>
+    <div class="tile"><strong>6. Report result</strong><span class="muted">Exit 0 on success; exit 1 on errors</span></div>
+  </div>
+</section>
+<nav class="toc">
+  <h2>Contents</h2>
+  <ol>
+    <li><a href="#header">Script header and shell safety</a></li><li><a href="#config">Configuration defaults</a></li>
+    <li><a href="#env">Environment and secrets</a></li><li><a href="#runtime">Resolved database settings</a></li>
+    <li><a href="#logging">Logging</a></li><li><a href="#postgres">PostgreSQL backup</a></li>
+    <li><a href="#mongo">MongoDB backup</a></li><li><a href="#upload">Remote upload</a></li>
+    <li><a href="#retention">Retention cleanup</a></li><li><a href="#main">Main execution flow</a></li>
+    <li><a href="#operations">Operational notes</a></li>
+  </ol>
+</nav>
+
+<section class="section" id="header">
+<h2>1. Script header and shell safety</h2>
+<p>The shebang selects Bash. Strict mode makes the script stop on many common shell errors and treats unset variables as errors. <code>pipefail</code> is especially important for the PostgreSQL pipeline: a failed <code>pg_dump</code> should not be hidden by a successful <code>gzip</code>.</p>
+<pre>#!/usr/bin/env bash
+set -euo pipefail</pre>
+<p>The comments at the top document the expected containers, credential sources, upload behaviour and MongoDB file-descriptor requirement. They are operational guidance rather than executable commands.</p>
+<div class="callout"><strong>MongoDB ulimit requirement:</strong> the MongoDB container must have a sufficiently high <code>nofile</code> ulimit. The script comments warn that Docker's default soft limit of 1024 can cause a full <code>mongodump</code> to exhaust file handles and crash <code>mongod</code>. Configure this in the MongoDB service in <code>server/docker-compose.yml</code>.</div>
+</section>
+
+<section class="section" id="config">
+<h2>2. Configuration defaults</h2>
+<p>This section determines paths, container names, upload settings and transporter options. The <code>${NAME:-default}</code> syntax uses the existing value when it is set and non-empty; otherwise it uses the default.</p>
+<pre>SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &amp;&amp; pwd)"
+BACKUP_DIR="${BACKUP_DIR:-$SCRIPT_DIR/backups}"
+RETENTION_DAYS=${RETENTION_DAYS:-7}
+
+POSTGRES_CONTAINER="${POSTGRES_CONTAINER:-db}"
+MONGO_CONTAINER="${MONGO_CONTAINER:-mongodb_container}"
+
+TRANSPORTER_USER="${TRANSPORTER_USER:-ubuntu}"
+TRANSPORTER_BIN="${TRANSPORTER_BIN:-/home/ubuntu/.local/bin/transporter-tui}"
+TRANSPORTER_DEST="${TRANSPORTER_DEST:-/EDSS}"
+TRANSPORTER_API_URL="${TRANSPORTER_API_URL:-}"
+TRANSPORTER_EMAIL="${TRANSPORTER_EMAIL:-}"
+TRANSPORTER_PASSWORD="${TRANSPORTER_PASSWORD:-}"
+TRANSPORTER_PASSWORD_FILE="${TRANSPORTER_PASSWORD_FILE:-}"
+TRANSPORTER_RELOGIN="${TRANSPORTER_RELOGIN:-auto}"
+STAGE_DIR="${STAGE_DIR:-/tmp}"
+UPLOAD_ENABLED="${UPLOAD_ENABLED:-1}"
+
+TIME_STAMP="$(date +%Y%m%d_%H%M%S)"
+LOG_FILE="${LOG_FILE:-$BACKUP_DIR/backup_$TIME_STAMP.log}"
+FAILED=0</pre>
+<table><thead><tr><th>Variable</th><th>Default</th><th>Purpose</th></tr></thead><tbody>
+<tr><td><code>BACKUP_DIR</code></td><td>Script directory + <code>/backups</code></td><td>Where local dumps and logs are stored.</td></tr>
+<tr><td><code>RETENTION_DAYS</code></td><td><code>7</code></td><td>Age threshold used by cleanup.</td></tr>
+<tr><td><code>POSTGRES_CONTAINER</code></td><td><code>db</code></td><td>PostgreSQL Docker container name.</td></tr>
+<tr><td><code>MONGO_CONTAINER</code></td><td><code>mongodb_container</code></td><td>MongoDB Docker container name.</td></tr>
+<tr><td><code>TRANSPORTER_USER</code></td><td><code>ubuntu</code></td><td>OS user that runs the upload CLI and owns its saved session.</td></tr>
+<tr><td><code>TRANSPORTER_BIN</code></td><td><code>/home/ubuntu/.local/bin/transporter-tui</code></td><td>Path to the transporter executable.</td></tr>
+<tr><td><code>TRANSPORTER_DEST</code></td><td><code>/EDSS</code></td><td>Remote destination directory.</td></tr>
+<tr><td><code>TRANSPORTER_RELOGIN</code></td><td><code>auto</code></td><td>Whether to force a login before upload.</td></tr>
+<tr><td><code>STAGE_DIR</code></td><td><code>/tmp</code></td><td>Temporary parent directory readable by the transporter user.</td></tr>
+<tr><td><code>UPLOAD_ENABLED</code></td><td><code>1</code></td><td>Enables upload for <code>1</code>, <code>true</code> or <code>yes</code>.</td></tr>
+<tr><td><code>TIME_STAMP</code></td><td>Current date/time</td><td>Unique suffix shared by this run's artifacts.</td></tr>
+</tbody></table>
+</section>
+
+<section class="section" id="env">
+<h2>3. Environment and secrets</h2>
+<p>The script loads two environment files relative to its own location. Existing exported variables are intended to take precedence over values in those files. Missing files produce a warning and do not immediately stop execution.</p>
+<pre>load_env() {
+  local file="$1"
+  [[ -f "$file" ]] || { echo "WARN: env file not found: $file" &gt;&amp;2; return 0; }
+  # shellcheck disable=SC1090
+  source "$file"
+}
+
+load_env "$SCRIPT_DIR/webapp/.env"
+load_env "$SCRIPT_DIR/server/.env"</pre>
+<p>The transporter password can alternatively be read from a file. This is useful for scheduled jobs where the password is stored in a restricted file rather than directly in the script or crontab.</p>
+<pre>if [[ -z "$TRANSPORTER_PASSWORD" &amp;&amp; -n "$TRANSPORTER_PASSWORD_FILE" ]]; then
+  if [[ -r "$TRANSPORTER_PASSWORD_FILE" ]]; then
+    TRANSPORTER_PASSWORD="$(<"$TRANSPORTER_PASSWORD_FILE")"
+    TRANSPORTER_PASSWORD="${TRANSPORTER_PASSWORD%$'\n'}"
+  else
+    echo "WARN: cannot read TRANSPORTER_PASSWORD_FILE: $TRANSPORTER_PASSWORD_FILE" &gt;&amp;2
+  fi
+fi</pre>
+<div class="callout"><strong>Important precedence detail:</strong> Bash <code>source</code> executes assignments in the current shell. As written, ordinary assignments inside a sourced .env file can overwrite variables exported before the script starts. The header comment says environment variables win, but this is only guaranteed for variables that the .env files do not reassign (or if the .env files use compatible default-only assignments). Review this if strict environment-over-.env precedence is required.</div>
+</section>
+
+<section class="section" id="runtime">
+<h2>4. Resolved database settings</h2>
+<p>These assignments map the application's environment variable names to the names used by the backup functions. The fallback chain allows the script to work with either the explicit backup variable or the application's existing variable.</p>
+<pre>POSTGRES_USER="${POSTGRES_USER:-${DATABASE_USER:-postgres}}"
+POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-${DATABASE_PASS:-}}"
+POSTGRES_DB="${POSTGRES_DB:-${DATABASE_NAME:-postgres}}"
+MONGO_DB="${MONGO_DB:-${MONGODB_NAME:-}}"
+MONGO_USER="${MONGO_USER:-}"
+MONGO_PASSWORD="${MONGO_PASSWORD:-}"</pre>
+<p>PostgreSQL defaults to user/database <code>postgres</code>. MongoDB database selection is optional: when no database name is configured, the dump command backs up all databases. MongoDB authentication is only added when the corresponding username/password values are non-empty.</p>
+</section>
+
+<section class="section" id="logging">
+<h2>5. Logging and output capture</h2>
+<p>The backup directory is created before output redirection. Standard output is appended to the timestamped log through <code>tee</code>; standard error is redirected to the same stream. The <code>log</code> helper prefixes messages with a readable timestamp.</p>
+<pre>mkdir -p "$BACKUP_DIR"
+exec &gt; &gt;(tee -a "$LOG_FILE")
+exec 2&gt;&amp;1
+
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }</pre>
+<p>Because the log file is created before the main run begins, it can also be included in the upload staging directory.</p>
+</section>
+
+<section class="section" id="postgres">
+<h2>6. PostgreSQL backup</h2>
+<p>The function runs <code>pg_dump</code> inside the configured PostgreSQL container. It passes the password to the process through <code>PGPASSWORD</code>, streams the SQL output through gzip, and writes a timestamped compressed file on the host.</p>
+<pre>backup_postgres() {
+  local file="$BACKUP_DIR/postgres_$TIME_STAMP.sql.gz"
+  log "Backing up PostgreSQL ($POSTGRES_DB) from container '$POSTGRES_CONTAINER'..."
+  if ! docker exec -e PGPASSWORD="$POSTGRES_PASSWORD" "$POSTGRES_CONTAINER" \
+       pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" 2&gt;&gt;"$LOG_FILE" \
+       | gzip &gt; "$file"; then
+    log "ERROR: PostgreSQL backup FAILED"
+    rm -f "$file"
+    FAILED=1
+  else
+    log "PostgreSQL backup OK: $file ($(du -h "$file" | cut -f1))"
+  fi
+}</pre>
+<p>On success, the function logs the output path and compressed file size. On failure, it removes the potentially incomplete file and sets the shared <code>FAILED</code> flag. The script can then continue to report other failures rather than treating the first dump failure as the only result.</p>
+</section>
+
+<section class="section" id="mongo">
+<h2>7. MongoDB backup</h2>
+<p>The function builds an argument array so optional command-line arguments remain correctly quoted. It invokes <code>mongodump</code> inside the MongoDB container and writes a compressed archive to the host.</p>
+<pre>backup_mongo() {
+  local file="$BACKUP_DIR/mongo_$TIME_STAMP.archive.gz"
+  local args=()
+  [[ -z "$MONGO_DB" ]] &amp;&amp; { log "WARN: no MONGODB_NAME in server/.env; backing up all databases"; }
+  if [[ -n "$MONGO_DB" ]]; then args+=("--db" "$MONGO_DB"); fi
+  if [[ -n "$MONGO_USER" ]]; then args+=("-u" "$MONGO_USER"); fi
+  if [[ -n "$MONGO_PASSWORD" ]]; then args+=("-p" "$MONGO_PASSWORD"); fi
+
+  log "Backing up MongoDB (${MONGO_DB:-all}) from container '$MONGO_CONTAINER'..."
+  if ! docker exec "$MONGO_CONTAINER" mongodump "${args[@]}" --archive --gzip \
+       2&gt;&gt;"$LOG_FILE" &gt; "$file"; then
+    log "ERROR: MongoDB backup FAILED"
+    rm -f "$file"
+    FAILED=1
+  else
+    log "MongoDB backup OK: $file ($(du -h "$file" | cut -f1))"
+  fi
+}</pre>
+<p><code>--archive --gzip</code> produces a single compressed archive suitable for restoration with <code>mongorestore</code>. If <code>MONGO_DB</code> is empty, no database filter is passed, so all databases are included.</p>
+<div class="callout"><strong>Authentication note:</strong> the current command passes <code>-u</code> and <code>-p</code> only when configured, but does not specify <code>--authenticationDatabase</code>. If the MongoDB user is created in an authentication database other than the default used by the client, add the appropriate option.</div>
+</section>
+
+<section class="section" id="upload">
+<h2>8. Remote upload through transporter-tui</h2>
+<p>Upload is optional. The function first checks the enable flag and confirms that the transporter binary exists. If either condition prevents upload, it logs a message and returns without failing the database backup.</p>
+<h3>8.1 Enablement and staging</h3>
+<pre>case "$UPLOAD_ENABLED" in
+  1|true|yes) : ;;
+  *) log "Upload disabled (UPLOAD_ENABLED=$UPLOAD_ENABLED). Skipping."; return 0 ;;
+esac
+[[ -x "$TRANSPORTER_BIN" ]] || { log "WARN: transporter binary not found ($TRANSPORTER_BIN); skipping upload."; return 0; }
+
+local stage="$STAGE_DIR/backup_$TIME_STAMP"
+rm -rf "$stage"
+mkdir -p "$stage"
+cp -f "$BACKUP_DIR"/postgres_"$TIME_STAMP".sql.gz \
+      "$BACKUP_DIR"/mongo_"$TIME_STAMP".archive.gz \
+      "$LOG_FILE" "$stage/" 2&gt;/dev/null || true</pre>
+<p>A unique staging directory is created for each run. The script attempts to copy both dump files and the log. Copy errors are suppressed, so a partial set of artifacts may still be uploaded if at least one file was copied.</p>
+<pre>if ! find "$stage" -maxdepth 1 -type f | grep -q .; then
+  rm -rf "$stage"
+  log "WARN: no backup artifacts to upload; skipping upload."
+  return 0
+fi</pre>
+<h3>8.2 Login behaviour</h3>
+<p><code>TRANSPORTER_RELOGIN</code> controls whether the CLI is asked to log in before uploading.</p>
+<table><thead><tr><th>Value</th><th>Behaviour</th></tr></thead><tbody>
+<tr><td><code>auto</code> (default)</td><td>Use the saved session and the CLI's automatic refresh/re-login behaviour.</td></tr>
+<tr><td><code>always</code>, <code>1</code>, <code>true</code>, <code>yes</code></td><td>Force a fresh login before upload, if a password is available.</td></tr>
+<tr><td><code>never</code>, <code>0</code>, <code>false</code>, <code>no</code></td><td>Do not explicitly request a fresh login; use the saved session.</td></tr>
+</tbody></table>
+<pre>local force_login=0
+case "$TRANSPORTER_RELOGIN" in
+  1|true|yes|always) force_login=1 ;;
+  0|false|no|never|auto|"") : ;;
+  *) log "WARN: unknown TRANSPORTER_RELOGIN='$TRANSPORTER_RELOGIN'; using auto." ;;
+esac
+
+if [[ -n "$TRANSPORTER_PASSWORD" ]]; then
+  log "Transporter session: automatic renewal enabled."
+else
+  log "Transporter session: using saved session (set TRANSPORTER_PASSWORD to enable automatic re-login)."
+fi
+
+if [[ "$force_login" -eq 1 &amp;&amp; -z "$TRANSPORTER_PASSWORD" ]]; then
+  log "WARN: TRANSPORTER_RELOGIN=always but no TRANSPORTER_PASSWORD is set; using saved session."
+  force_login=0
+elif [[ "$force_login" -eq 1 ]]; then
+  log "Transporter session: forcing a fresh login before upload."
+fi</pre>
+<h3>8.3 Constructing and running the upload command</h3>
+<p>The command is assembled as a Bash array. It runs the transporter executable as <code>TRANSPORTER_USER</code> using <code>sudo -u</code>. When a password exists, it is exported and explicitly preserved into the target user's process environment. The password is not placed in the command-line arguments.</p>
+<pre>local cmd=(sudo -u "$TRANSPORTER_USER")
+if [[ -n "$TRANSPORTER_PASSWORD" ]]; then
+  export TRANSPORTER_PASSWORD
+  cmd+=(--preserve-env=TRANSPORTER_PASSWORD)
+fi
+cmd+=("$TRANSPORTER_BIN")
+if [[ "$force_login" -eq 1 ]]; then
+  cmd+=(--login)
+  if [[ -n "$TRANSPORTER_API_URL" ]]; then
+    cmd+=(--api-url="$TRANSPORTER_API_URL")
+  fi
+  if [[ -n "$TRANSPORTER_EMAIL" ]]; then
+    cmd+=(--email="$TRANSPORTER_EMAIL")
+  fi
+fi
+cmd+=(-r --src="$stage" --dest="$TRANSPORTER_DEST")
+
+log "Uploading backup_$TIME_STAMP to $TRANSPORTER_DEST via transporter-tui..."
+if ! "${cmd[@]}" &gt;&gt;"$LOG_FILE" 2&gt;&amp;1; then
+  log "ERROR: transporter-tui upload FAILED (staging files kept in $stage)"
+  FAILED=1
+else
+  log "Upload OK: backup_$TIME_STAMP -&gt; $TRANSPORTER_DEST"
+  rm -rf "$stage"
+fi</pre>
+<p>The <code>-r</code> option is passed to the CLI along with the source staging directory and remote destination. A successful upload removes the staging directory. A failed upload preserves it for investigation or retry and marks the overall run as failed.</p>
+<div class="callout"><strong>Remote layout:</strong> the script documents that each run is uploaded into a new timestamped folder such as <code>backup_20261128_114900</code> under <code>/EDSS</code>, avoiding overwriting previous remote backup folders. This folder-creation behaviour depends on the semantics of <code>transporter-tui</code>.</div>
+</section>
+
+<section class="section" id="retention">
+<h2>9. Local retention cleanup</h2>
+<p>The cleanup function targets only the expected backup artifact patterns and directories at the top level of <code>BACKUP_DIR</code>. It deletes matching items whose modification time is older than the configured number of days.</p>
+<pre>purge_old_backups() {
+  log "Purging backups older than $RETENTION_DAYS days..."
+  find "$BACKUP_DIR" -maxdepth 1 \( \
+         -type f \( -name 'postgres_*.sql.gz' -o -name 'mongo_*.archive.gz' -o -name 'backup_*.log' \) \
+         -o -type d -name 'backup_*' \) \
+       -mtime +"$RETENTION_DAYS" -delete
+}</pre>
+<p>This removes old PostgreSQL dumps, MongoDB archives, backup logs and matching staging-like directories located inside the backup directory. It does not remove arbitrary files in that directory.</p>
+<div class="callout"><strong>Retention semantics:</strong> <code>find -mtime +N</code> uses whole 24-hour periods and the <code>+</code> comparison is not an exact “at N days” cutoff. Validate the behaviour against the retention policy you intend to enforce.</div>
+</section>
+
+<section class="section" id="main">
+<h2>10. Main execution flow</h2>
+<p>The main block logs the start, checks that both containers are running, and only proceeds with backup work if both checks pass. It then runs the two dumps, upload, and retention cleanup in sequence.</p>
+<pre>log "Starting backup run ($TIME_STAMP)"
+log "Backup directory: $BACKUP_DIR"
+
+container_running() {
+  docker ps --format '{{.Names}}' | grep -qx "$1"
+}
+
+container_running "$POSTGRES_CONTAINER" \
+  || { log "ERROR: container '$POSTGRES_CONTAINER' not running"; FAILED=1; }
+container_running "$MONGO_CONTAINER" \
+  || { log "ERROR: container '$MONGO_CONTAINER' not running"; FAILED=1; }
+
+if [[ "$FAILED" -eq 0 ]]; then
+  backup_postgres
+  backup_mongo
+  upload_backups
+  purge_old_backups
+fi
+
+if [[ "$FAILED" -ne 0 ]]; then
+  log "Backup run COMPLETED WITH ERRORS. Check $LOG_FILE"
+  exit 1
+fi
+log "Backup run completed successfully."</pre>
+<p><code>container_running</code> compares the exact container name against the names reported by <code>docker ps</code>. If either container is stopped, backup functions are skipped. The final exit status is non-zero if a dump or upload function set <code>FAILED=1</code>.</p>
+</section>
+
+<section class="section" id="operations">
+<h2>11. Operational notes and checks</h2>
+<h3>Expected output files</h3>
+<table><thead><tr><th>Artifact</th><th>Example filename</th><th>Contents</th></tr></thead><tbody>
+<tr><td>PostgreSQL dump</td><td><code>postgres_YYYYMMDD_HHMMSS.sql.gz</code></td><td>Compressed SQL dump produced by <code>pg_dump</code>.</td></tr>
+<tr><td>MongoDB dump</td><td><code>mongo_YYYYMMDD_HHMMSS.archive.gz</code></td><td>Compressed archive produced by <code>mongodump</code>.</td></tr>
+<tr><td>Run log</td><td><code>backup_YYYYMMDD_HHMMSS.log</code></td><td>Messages and command output captured for the run.</td></tr>
+<tr><td>Upload staging</td><td><code>$STAGE_DIR/backup_YYYYMMDD_HHMMSS/</code></td><td>Temporary copies of available dumps and the log; removed after successful upload.</td></tr>
+</tbody></table>
+<h3>Example execution</h3>
+<pre>chmod +x backup.sh
+./backup.sh</pre>
+<p>To override selected settings for one run, export them before execution:</p>
+<pre>UPLOAD_ENABLED=0 RETENTION_DAYS=14 ./backup.sh
+
+# Example: use a different backup location
+BACKUP_DIR=/var/backups/application ./backup.sh</pre>
+<h3>Pre-production checklist</h3>
+<ul>
+<li>Confirm the script is located alongside the expected <code>webapp/</code> and <code>server/</code> directories.</li>
+<li>Confirm PostgreSQL and MongoDB container names match the configured values.</li>
+<li>Verify database credentials and MongoDB authentication settings.</li>
+<li>Set and verify the MongoDB container's <code>nofile</code> ulimit.</li>
+<li>Confirm the transporter binary is executable and available to the configured OS user.</li>
+<li>Confirm <code>STAGE_DIR</code> is accessible to that user and <code>sudo</code> permits the command.</li>
+<li>Test a restore from both backup formats; a successful dump alone does not prove restorability.</li>
+<li>Check disk space, file permissions, log access and retention behaviour.</li>
+<li>Test upload failure and retry behaviour before relying on scheduled backups.</li>
+</ul>
+<h3>Important implementation observations</h3>
+<ul>
+<li>The script only performs upload when both database containers are running and both backup functions have been reached; upload is still attempted if one dump fails because the functions record failure rather than exiting.</li>
+<li>The staging copy command uses <code>|| true</code>, so copy failures do not themselves set the failure flag. Consider validating that both expected dump files exist before uploading if complete backups are mandatory.</li>
+<li>If transporter is missing or upload is disabled, the function skips upload without marking the run failed. This means a local-only run can finish successfully.</li>
+<li>Cleanup runs only after the backup/upload sequence is entered. If a container is down, retention cleanup is skipped too.</li>
+<li>The log is created in <code>BACKUP_DIR</code>. Ensure the filesystem has sufficient space and suitable access controls, since logs may contain operational details.</li>
+</ul>
+</section>
+<footer>Documentation generated from the supplied Bash script. Command behaviour and environment-specific details should be verified against the installed versions of Docker, PostgreSQL, MongoDB Database Tools and transporter-tui.</footer>
+</main>
+</body>
+</html>
