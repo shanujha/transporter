@@ -14,17 +14,17 @@ environment files, optionally stages and uploads backup artifacts to a
 remote `/EDSS` destination, and removes old local backup artifacts
 according to a retention period.
 
-**1. Load configuration**Environment variables and .env files
+**1. Load configuration** Environment variables and .env files
 
-**2. Validate containers**Check both Docker containers are running
+**2. Validate containers** Check both Docker containers are running
 
-**3. Create backups**pg_dump and mongodump, compressed
+**3. Create backups** pg_dump and mongodump, compressed
 
-**4. Upload (optional)**Stage artifacts and run transporter-tui
+**4. Upload (optional)** Stage artifacts and run transporter-tui
 
-**5. Apply retention**Delete artifacts older than configured age
+**5. Apply retention** Delete artifacts older than configured age
 
-**6. Report result**Exit 0 on success; exit 1 on errors
+**6. Report result** Exit 0 on success; exit 1 on errors
 
 ## Contents
 
@@ -463,7 +463,3 @@ To override selected settings for one run, export them before execution:
   sufficient space and suitable access controls, since logs may contain
   operational details.
 
-Documentation generated from the supplied Bash script. Command behaviour
-and environment-specific details should be verified against the
-installed versions of Docker, PostgreSQL, MongoDB Database Tools and
-transporter-tui.
